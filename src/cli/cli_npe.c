@@ -24,11 +24,16 @@ static const char *guess_service_name(int port)
 {
     switch (port)
     {
-    case 80: return "http";
-    case 443: return "https";
-    case 22: return "ssh";
-    case 53: return "dns";
-    default: return NULL;
+    case 80:
+        return "http";
+    case 443:
+        return "https";
+    case 22:
+        return "ssh";
+    case 53:
+        return "dns";
+    default:
+        return NULL;
     }
 }
 
@@ -361,17 +366,17 @@ static int run_target(const char *script_expr,
     host.ports[0].protocol = NPE_PROTO_TCP;
     host.ports[0].state = NPE_PORT_OPEN;
 
+    char *svc_dup = NULL;
     const char *svc = guess_service_name(port_number);
     if (svc)
-        host.ports[0].service_name = strdup(svc);
+        svc_dup = host.ports[0].service_name = strdup(svc);
 
     err = npe_engine_add_host(engine, &host);
-
-    free(host.ports[0].service_name);
-    free(host.ports);
+    free(host.ports); // array itself is safe — engine copied it
 
     if (err != NPE_OK)
     {
+        free(svc_dup);
         np_error(NP_ERR_RUNTIME, "Error adding host %s: %d\n", target, err);
         npe_engine_destroy(&engine);
         return 1;
@@ -381,6 +386,7 @@ static int run_target(const char *script_expr,
         print_live_step("Executing scripts");
 
     err = npe_engine_run(engine);
+    free(svc_dup);
     if (err != NPE_OK)
     {
         np_error(NP_ERR_RUNTIME, "Error running scripts on %s: %d\n", target, err);
