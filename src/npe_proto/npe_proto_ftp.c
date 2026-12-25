@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <arpa/inet.h>
 #include <lua.h>
 #include <lauxlib.h>
@@ -47,6 +48,9 @@ static int tcp_connect(const char *host, uint16_t port) {
     for (rp = res; rp; rp = rp->ai_next) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
@@ -109,7 +113,11 @@ npe_error_t npe_ftp_connect(const char *host,
         return NPE_ERROR_CONNECTION;
     }
 
-    ftp_readline(c->ctrl_fd, c->banner, sizeof(c->banner));
+    if (ftp_readline(c->ctrl_fd, c->banner, sizeof(c->banner)) <= 0) {
+        close(c->ctrl_fd);
+        free(c);
+        return NPE_ERROR_CONNECTION;
+    }
 
     c->host = strdup(host);
     c->port = port;

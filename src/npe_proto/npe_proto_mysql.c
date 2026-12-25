@@ -5,19 +5,30 @@
 #include <unistd.h>
 #include <netdb.h>
 #include <stdint.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <openssl/sha.h>
 
 static int mysql_connect(const char *host, uint16_t port) {
     struct addrinfo hints = {0}, *res;
     char portbuf[16];
-    int fd;
+    int fd = -1;
 
     snprintf(portbuf, sizeof(portbuf), "%u", port);
     hints.ai_socktype = SOCK_STREAM;
-    getaddrinfo(host, portbuf, &hints, &res);
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res)
+        return -1;
 
-    fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    connect(fd, res->ai_addr, res->ai_addrlen);
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
     freeaddrinfo(res);
     return fd;
 }
@@ -248,15 +259,28 @@ int npe_lua_mysql_banner(lua_State *L) {
     int port = luaL_optinteger(L, 2, 3306);
 
     int fd = mysql_connect(host, port);
-    uint8_t *pkt;
-    size_t len;
+    if (fd < 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "MySQL connection failed");
+        return 2;
+    }
+    uint8_t *pkt = NULL;
+    size_t len = 0;
 
-    mysql_read_packet(fd, &pkt, &len);
+    if (mysql_read_packet(fd, &pkt, &len) != 0 || !pkt || len < 2) {
+        if (pkt) free(pkt);
+        close(fd);
+        lua_pushnil(L);
+        lua_pushstring(L, "MySQL handshake failed");
+        return 2;
+    }
     close(fd);
 
     lua_newtable(L);
     lua_pushinteger(L, pkt[0]);
     lua_setfield(L, -2, "protocol_version");
+    /* server_version is a NUL-terminated string within the packet */
+    pkt[len - 1] = 0;
     lua_pushstring(L, (char *)(pkt + 1));
     lua_setfield(L, -2, "server_version");
 

@@ -5,18 +5,30 @@
 #include <unistd.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 
 static int smb_connect(const char *host, uint16_t port) {
     struct addrinfo hints = {0}, *res;
     char portbuf[16];
-    int fd;
+    int fd = -1;
 
     snprintf(portbuf, sizeof(portbuf), "%u", port);
     hints.ai_socktype = SOCK_STREAM;
-    getaddrinfo(host, portbuf, &hints, &res);
-    fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    connect(fd, res->ai_addr, res->ai_addrlen);
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res)
+        return -1;
+
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
     freeaddrinfo(res);
     return fd;
 }
@@ -49,11 +61,23 @@ int npe_lua_smb_negotiate(lua_State *L) {
     uint16_t port = luaL_optinteger(L, 2, 445);
 
     int fd = smb_connect(host, port);
+    if (fd < 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "SMB connection failed");
+        return 2;
+    }
     smb_send_negotiate(fd);
 
     uint8_t resp[256];
-    read(fd, resp, sizeof(resp));
+    ssize_t n = read(fd, resp, sizeof(resp));
     close(fd);
+
+    if (n < 70 || resp[4] != 0xFE || resp[5] != 'S' ||
+        resp[6] != 'M' || resp[7] != 'B') {
+        lua_pushnil(L);
+        lua_pushstring(L, "No valid SMB2 negotiate response");
+        return 2;
+    }
 
     lua_newtable(L);
     lua_pushstring(L, "SMB2");
@@ -73,6 +97,12 @@ int npe_lua_smb_login_anonymous(lua_State *L) {
     strncpy(s->host, host, sizeof(s->host)-1);
     s->port = port;
     s->sockfd = smb_connect(host, port);
+    if (s->sockfd < 0) {
+        lua_pop(L, 1); /* discard unusable session userdata */
+        lua_pushnil(L);
+        lua_pushstring(L, "SMB connection failed");
+        return 2;
+    }
     s->dialect = NPE_SMB_DIALECT_SMB3_110;
 
     luaL_getmetatable(L, NPE_SMB_SESSION_METATABLE);

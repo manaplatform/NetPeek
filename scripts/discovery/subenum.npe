@@ -8,6 +8,11 @@ end
 
 action = function(host)
     local domain = (npe.args and npe.args.domain) or host.hostname or host.ip
+    -- CLI targets are literals in host.ip; strip a leading subdomain label
+    -- only when it looks like a full hostname (best-effort, no PSL available).
+    if domain and domain:match("^www%.") then
+        domain = domain:sub(5)
+    end
     if not domain or domain == "" then
         return "ERROR: missing domain"
     end
@@ -17,7 +22,8 @@ action = function(host)
 
     for _, w in ipairs(words) do
         local fqdn = w .. "." .. domain
-        local ans = npe.dns.resolve(fqdn, "A")
+        -- resolve(hostname [, nameserver [, timeout_ms]]) — no type argument
+        local ans = npe.dns.resolve(fqdn)
         if ans and ans.records and #ans.records > 0 then
             table.insert(out, fqdn .. " => " .. tostring(ans.records[1].value or ""))
         end

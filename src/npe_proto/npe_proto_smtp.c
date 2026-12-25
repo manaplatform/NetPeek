@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -99,13 +100,36 @@ npe_error_t npe_smtp_connect(const char *host,
     snprintf(portbuf, sizeof(portbuf), "%u", port);
 
     hints.ai_socktype = SOCK_STREAM;
-    getaddrinfo(host, portbuf, &hints, &res);
+    if (getaddrinfo(host, portbuf, &hints, &res) != 0 || !res) {
+        free(c);
+        return NPE_ERROR_CONNECTION;
+    }
 
-    c->fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    connect(c->fd, res->ai_addr, res->ai_addrlen);
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    c->fd = -1;
+    for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            c->fd = fd;
+            break;
+        }
+        close(fd);
+    }
     freeaddrinfo(res);
 
-    smtp_read(c->fd, c->banner);
+    if (c->fd < 0) {
+        free(c);
+        return NPE_ERROR_CONNECTION;
+    }
+
+    if (smtp_read(c->fd, c->banner) <= 0) {
+        close(c->fd);
+        free(c);
+        return NPE_ERROR_CONNECTION;
+    }
 
     c->host = strdup(host);
     c->port = port;
@@ -328,6 +352,13 @@ static int lua_smtp_banner(lua_State *L)
     }
 
     npe_smtp_get_banner(conn, &banner);
+    if (!banner.raw_banner || banner.raw_banner[0] == '\0') {
+        free((void *)banner.raw_banner);
+        npe_smtp_disconnect(conn);
+        lua_pushnil(L);
+        lua_pushstring(L, "No SMTP banner received");
+        return 2;
+    }
     lua_pushstring(L, banner.raw_banner ? banner.raw_banner : "");
 
     free((void *)banner.raw_banner);

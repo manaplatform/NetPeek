@@ -805,10 +805,15 @@ npe_error_t npe_engine_run(npe_engine_t *engine)
                 if (port->state != NPE_PORT_OPEN)
                     continue;
 
+                /* Queue portrule scripts by phase only.  Applying a static
+                 * port filter here used to drop every script whose
+                 * portrule_ports metadata did not list the scanned port,
+                 * even when the script's Lua portrule explicitly matches
+                 * it (e.g. http-title on 8080).  Let the Lua portrule
+                 * decide whether the port is interesting. */
                 npe_script_filter_t pf;
                 memset(&pf, 0, sizeof(pf));
                 pf.phase = NPE_PHASE_PORTRULE;
-                pf.port = port->number;
 
                 const npe_script_t **portrules = NULL;
                 size_t prc = 0;

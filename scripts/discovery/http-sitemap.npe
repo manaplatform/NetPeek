@@ -11,11 +11,15 @@ end
 
 action = function(host, port)
     local http = require "http"
-    local url = string.format("http://%s:%d/sitemap.xml", host.ip, port.number)
-    
-    local response = http.get(url)
-    if not response or response.status ~= 200 then
-        return nil
+    local scheme = (port.number == 443 or port.service == "https") and "https" or "http"
+    local url = string.format("%s://%s:%d/sitemap.xml", scheme, host.ip, port.number)
+
+    local response, err = http.get(url)
+    if not response then
+        return "HTTP request failed: " .. tostring(err or "unknown error")
+    end
+    if response.status ~= 200 then
+        return "HTTP " .. tostring(response.status) .. " for /sitemap.xml"
     end
     
     local body = response.body or ""

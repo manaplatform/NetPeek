@@ -12,7 +12,8 @@ action = function(host, port)
     local http = require "http"
 
     local scheme = (port.number == 443 or port.service == "https") and "https" or "http"
-    local target = host.name or host.ip
+    -- runtime exposes host.ip / host.hostname (there is no host.name)
+    local target = (host.hostname and host.hostname ~= "") and host.hostname or host.ip
     local alt_target = nil
     if not target:match("^www%.") then
         alt_target = "www." .. target
