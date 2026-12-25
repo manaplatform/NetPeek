@@ -11,17 +11,27 @@ end
 
 action = function(host, port)
     local http = require "http"
-    local url = string.format("http://%s:%d/", host.ip, port.number)
-    
-    local response = http.get(url)
+    local scheme = (port.number == 443 or port.service == "https") and "https" or "http"
+    local url = string.format("%s://%s:%d/", scheme, host.ip, port.number)
+
+    local response, err = http.get(url)
     if not response then
-        return nil
+        return "HTTP request failed: " .. tostring(err or "unknown error")
     end
-    
+
     local output = {}
+    local seen = {}
     for k, v in pairs(response.headers or {}) do
-        table.insert(output, string.format("%s: %s", k, v))
+        -- library also exposes lowercase aliases; print original-case keys
+        if type(v) ~= "table" and k:find("%u") and not seen[k:lower()] then
+            seen[k:lower()] = true
+            table.insert(output, string.format("%s: %s", k, tostring(v)))
+        end
     end
-    
+
+    if #output == 0 then
+        return "No response headers (HTTP " .. tostring(response.status or response.status_code or "?") .. ")"
+    end
+    table.sort(output)
     return table.concat(output, "\n")
 end

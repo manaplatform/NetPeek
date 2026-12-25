@@ -966,11 +966,17 @@ npe_dns_query(const char *hostname, uint16_t qtype,
               const char *nameserver, uint32_t timeout_ms,
               npe_dns_result_t *result)
 {
-    if (!hostname || !result)
+    if (!result)
         return -1;
 
+    /* Always zero the result first so callers can safely free it even on
+     * early failure paths (e.g. invalid input) before any record array is
+     * allocated. */
     memset(result, 0, sizeof(*result));
     result->qtype = qtype;
+
+    if (!hostname)
+        return -1;
     strncpy(result->hostname, hostname, sizeof(result->hostname) - 1);
 
     if (timeout_ms == 0)
@@ -1052,7 +1058,14 @@ int
 npe_dns_reverse(const char *ip, const char *nameserver,
                 uint32_t timeout_ms, npe_dns_result_t *result)
 {
-    if (!ip || !result)
+    if (!result)
+        return -1;
+
+    /* Zero the result before parsing so callers can safely call
+     * npe_dns_result_free() even if the IP is invalid. */
+    memset(result, 0, sizeof(*result));
+
+    if (!ip)
         return -1;
 
     char arpa_name[256];
@@ -1310,7 +1323,7 @@ dns_lua_do_query(lua_State *L, uint16_t qtype)
     uint32_t    timeout_ms;
     dns_parse_lua_args(L, &hostname, &nameserver, &timeout_ms);
 
-    npe_dns_result_t result;
+    npe_dns_result_t result = {0};
     int rc = npe_dns_query(hostname, qtype, nameserver, timeout_ms, &result);
     if (rc < 0) {
         npe_dns_result_free(&result);
@@ -1366,7 +1379,7 @@ npe_dns_l_reverse(lua_State *L)
     const char *nameserver = luaL_optstring(L, 2, NULL);
     uint32_t timeout_ms = (uint32_t)luaL_optinteger(L, 3, NPE_DNS_DEFAULT_TIMEOUT_MS);
 
-    npe_dns_result_t result;
+    npe_dns_result_t result = {0};
     int rc = npe_dns_reverse(ip, nameserver, timeout_ms, &result);
     if (rc < 0) {
         npe_dns_result_free(&result);
@@ -1423,7 +1436,7 @@ npe_dns_l_axfr(lua_State *L)
     const char *domain     = luaL_checkstring(L, 2);
     uint32_t timeout_ms    = (uint32_t)luaL_optinteger(L, 3, NPE_DNS_DEFAULT_TIMEOUT_MS);
 
-    npe_dns_result_t result;
+    npe_dns_result_t result = {0};
     int rc = npe_dns_query(domain, DNS_TYPE_AXFR, nameserver, timeout_ms, &result);
     if (rc < 0) {
         npe_dns_result_free(&result);
@@ -1486,7 +1499,7 @@ npe_dns_l_query(lua_State *L)
         }
     }
 
-    npe_dns_result_t result;
+    npe_dns_result_t result = {0};
     int rc = npe_dns_query(hostname, qtype, nameserver, timeout_ms, &result);
     if (rc < 0) {
         npe_dns_result_free(&result);

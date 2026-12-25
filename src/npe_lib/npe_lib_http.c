@@ -1064,6 +1064,10 @@ int npe_http_push_response(lua_State *L, const npe_http_response_t *resp)
     lua_pushinteger(L, resp->status_code);
     lua_setfield(L, -2, "status");
 
+    /* Alias used by scripts written against the npe.http response shape. */
+    lua_pushinteger(L, resp->status_code);
+    lua_setfield(L, -2, "status_code");
+
     lua_pushstring(L, resp->status_line);
     lua_setfield(L, -2, "status_line");
 
@@ -1073,6 +1077,21 @@ int npe_http_push_response(lua_State *L, const npe_http_response_t *resp)
     {
         lua_pushstring(L, resp->headers[i].value);
         lua_setfield(L, -2, resp->headers[i].name);
+
+        /* Also expose a lowercase key so header lookups are case-insensitive. */
+        char lower_name[sizeof(resp->headers[i].name)];
+        size_t j = 0;
+        for (; resp->headers[i].name[j] && j < sizeof(lower_name) - 1; j++)
+        {
+            char ch = resp->headers[i].name[j];
+            lower_name[j] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+        }
+        lower_name[j] = '\0';
+        if (strcmp(lower_name, resp->headers[i].name) != 0)
+        {
+            lua_pushstring(L, resp->headers[i].value);
+            lua_setfield(L, -2, lower_name);
+        }
     }
     lua_setfield(L, -2, "headers");
 

@@ -8,22 +8,28 @@ portrule = function(host, port)
 end
 
 action = function(host, port)
-    local socket = net.connect(host.ip, port.number)
+    local socket, cerr = net.connect(host.ip, port.number, 5000)
     if not socket then
-        return nil
+        return nil, cerr or "connect failed"
     end
-    
-    -- Send HTTP request to trigger a response
-    local request = "GET / HTTP/1.0\r\n\r\n"
-    net.send(socket, request)
-    
-    net.set_timeout(socket, 5000)
+
+    -- Many services (SSH, SMTP, FTP, ...) speak first on connect.
+    net.set_timeout(socket, 1000)
     local banner = net.recv(socket)
+
+    -- Request/response services (HTTP, etc.): probe if nothing arrived.
+    if not banner or #banner == 0 then
+        net.set_timeout(socket, 3000)
+        net.send(socket, "GET / HTTP/1.0\r\nHost: " .. tostring(host.ip or "") .. "\r\n\r\n")
+        net.set_timeout(socket, 5000)
+        banner = net.recv(socket)
+    end
+
     net.close(socket)
-    
+
     if banner and #banner > 0 then
-        return "Banner: " .. banner
+        local first = banner:match("^[^\r\n]+") or banner
+        return "Banner: " .. first
     end
     return nil
 end
-

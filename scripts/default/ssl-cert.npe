@@ -8,14 +8,26 @@ portrule = function(host, port)
 end
 
 action = function(host, port)
-    local cert = ssl.get_cert(host.ip, port.number)
-    if not cert then
-        return nil
+    -- ssl.get_cert() takes a connection object from ssl.connect(), and the
+    -- certificate fields (subject/issuer/...) are plain strings.
+    local conn, cerr = ssl.connect(host.ip, port.number, 5000)
+    if not conn then
+        return "TLS connect failed: " .. tostring(cerr or "unknown error")
     end
+
+    local cert, err = ssl.get_cert(conn)
+    if not cert then
+        return "No certificate: " .. tostring(err or "unknown error")
+    end
+
     local output = {}
-    table.insert(output, "Subject: " .. cert.subject.CN)
-    table.insert(output, "Issuer:  " .. cert.issuer.CN)
-    table.insert(output, "Valid:   " .. cert.not_before .. " to " .. cert.not_after)
-    table.insert(output, "SANs:    " .. table.concat(cert.san, ", "))
+    table.insert(output, "Subject: " .. tostring(cert.subject or ""))
+    table.insert(output, "Issuer:  " .. tostring(cert.issuer or ""))
+    table.insert(output, "Valid:   " .. tostring(cert.not_before or "") ..
+                 " to " .. tostring(cert.not_after or ""))
+    table.insert(output, "Serial:  " .. tostring(cert.serial or ""))
+    table.insert(output, "SHA256:  " .. tostring(cert.fingerprint_sha256 or ""))
+    table.insert(output, "Key:     " .. tostring(cert.public_key_type or "") ..
+                 " " .. tostring(cert.public_key_bits or ""))
     return table.concat(output, "\n")
 end

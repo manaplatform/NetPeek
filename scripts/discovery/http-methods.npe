@@ -11,13 +11,14 @@ end
 
 action = function(host, port)
     local http = require "http"
-    local url = string.format("http://%s:%d/", host.ip, port.number)
-    
-    local response = http.request("OPTIONS", url)
+    local scheme = (port.number == 443 or port.service == "https") and "https" or "http"
+    local url = string.format("%s://%s:%d/", scheme, host.ip, port.number)
+
+    local response, err = http.request("OPTIONS", url, { follow_redirects = false })
     if not response then
-        return nil
+        return "HTTP OPTIONS failed: " .. tostring(err or "unknown error")
     end
-    
+
     local allow = response.headers["Allow"] or response.headers["allow"]
     if allow then
         return "Allowed methods: " .. allow

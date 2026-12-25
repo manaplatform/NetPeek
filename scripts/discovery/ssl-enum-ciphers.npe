@@ -10,10 +10,23 @@ portrule = function(host, port)
 end
 
 action = function(host, port)
+    -- enum_ciphers returns an array of {name=..., bits=..., version=...}
+    -- tables, so format each entry instead of table.concat on tables.
     local ok, res = pcall(npe.tls.enum_ciphers, host.ip, port.number)
-    if ok and type(res) == "table" then
-        return table.concat(res, "\n")
+    if ok and type(res) == "table" and #res > 0 then
+        local lines = {"Supported cipher suites (client capability list):"}
+        for _, c in ipairs(res) do
+            if type(c) == "table" then
+                table.insert(lines, string.format("%s (%s, %s bits)",
+                    tostring(c.name or ""), tostring(c.version or ""),
+                    tostring(c.bits or "")))
+            else
+                table.insert(lines, tostring(c))
+            end
+        end
+        return table.concat(lines, "\n")
     end
+
     local fd, err = npe.socket_connect(host.ip, port.number, 3000)
     if not fd then
         return "ERROR: " .. tostring(err)
@@ -21,4 +34,3 @@ action = function(host, port)
     net.close(fd)
     return "TLS port reachable (cipher enumeration unavailable in this build)"
 end
-

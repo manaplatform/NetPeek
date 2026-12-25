@@ -790,20 +790,11 @@ static int npe_http__parse_header_line(const char *line,
 /*    Reads lines until blank line (\r\n\r\n).
  *    Dynamically allocates resp->headers array.
  *    Returns 0 on success, -1 on error.                                     */
-static int npe_http__read_headers(int fd, SSL *ssl,
-                                  npe_http_response_t *resp,
-                                  uint32_t timeout_ms)
+static int npe_http__read_header_block(int fd, SSL *ssl,
+                                       npe_http_response_t *resp,
+                                       uint32_t timeout_ms)
 {
     char line_buf[NPE_HTTP__LINE_BUF_SIZE];
-
-    /* Read status line first */
-    int line_len = npe_http__recv_line(fd, ssl, line_buf,
-                                       sizeof(line_buf), timeout_ms);
-    if (line_len < 0)
-        return -1;
-
-    if (npe_http__parse_status_line(line_buf, resp) < 0)
-        return -1;
 
     /* Allocate initial headers array */
     size_t hdr_cap = NPE_HTTP__INITIAL_HDR_ALLOC;
@@ -816,8 +807,8 @@ static int npe_http__read_headers(int fd, SSL *ssl,
     /* Read header lines */
     for (;;)
     {
-        line_len = npe_http__recv_line(fd, ssl, line_buf,
-                                       sizeof(line_buf), timeout_ms);
+        int line_len = npe_http__recv_line(fd, ssl, line_buf,
+                                           sizeof(line_buf), timeout_ms);
         if (line_len < 0)
             return -1;
 
@@ -851,6 +842,25 @@ static int npe_http__read_headers(int fd, SSL *ssl,
     }
 
     return 0;
+}
+
+/* Read a complete response preamble (status line + header block).
+ * Kept for callers that have not consumed the status line yet. */
+static int npe_http__read_headers(int fd, SSL *ssl,
+                                  npe_http_response_t *resp,
+                                  uint32_t timeout_ms)
+{
+    char line_buf[NPE_HTTP__LINE_BUF_SIZE];
+
+    int line_len = npe_http__recv_line(fd, ssl, line_buf,
+                                       sizeof(line_buf), timeout_ms);
+    if (line_len < 0)
+        return -1;
+
+    if (npe_http__parse_status_line(line_buf, resp) < 0)
+        return -1;
+
+    return npe_http__read_header_block(fd, ssl, resp, timeout_ms);
 }
 
 /* ── Helper: find header value by name (case-insensitive) ─────────────────── */
@@ -1877,9 +1887,13 @@ static int npe_http__perform_single(const npe_http_request_t *req,
         }
     }
 
-    /* ── Read Response Headers ───────────────────────────────────────────── */
-    if (npe_http__read_headers(fd, ssl, resp,
-                               req->timeout_ms) < 0)
+    /* ── Read Response Headers ───────────────────────────────────────────── *
+     * The status line was already consumed above, so read only the header
+     * block here.  npe_http__read_headers() re-reads a status line, which
+     * previously swallowed the first header line and then failed on the
+     * following line, making every npe.http call return nil.            */
+    if (npe_http__read_header_block(fd, ssl, resp,
+                                    req->timeout_ms) < 0)
     {
         snprintf(resp->status_line, sizeof(resp->status_line),
                  "Failed to read response headers");

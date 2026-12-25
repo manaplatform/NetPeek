@@ -7,40 +7,60 @@ hostrule = function(host)
     return host.status == "up"
 end
 
+local function all_values(result)
+    local values = {}
+    if result and result.records then
+        for _, rec in ipairs(result.records) do
+            if rec.value and rec.value ~= "" then
+                table.insert(values, rec.value)
+            end
+        end
+    end
+    return values
+end
+
 action = function(host)
     local output = {}
-    
-    if host.hostname and host.hostname ~= "" then
-        table.insert(output, "Hostname: " .. host.hostname)
-    end
-    
-    local ptr = npe.dns.reverse(host.ip)
-    if ptr and ptr.records and #ptr.records > 0 then
-        table.insert(output, "PTR: " .. ptr.records[1].value)
-    end
-    
-    if host.hostname and host.hostname ~= "" then
-        local mx = npe.dns.mx(host.hostname)
-        if mx and mx.records and #mx.records > 0 then
-            local mx_list = {}
-            for _, rec in ipairs(mx.records) do
-                table.insert(mx_list, rec.value)
-            end
-            table.insert(output, "MX: " .. table.concat(mx_list, ", "))
+
+    -- When run from the CLI, host.ip holds the literal target (which may be a
+    -- name) and host.hostname is usually empty. Prefer hostname when present,
+    -- otherwise fall back to the target string so forward lookups still work.
+    local target = (host.hostname and host.hostname ~= "") and host.hostname or host.ip
+
+    if target and target ~= "" then
+        table.insert(output, "Target: " .. target)
+
+        local a = npe.dns.resolve(target)
+        local a_values = all_values(a)
+        if #a_values > 0 then
+            table.insert(output, "A: " .. table.concat(a_values, ", "))
         end
-        
-        local ns = npe.dns.ns(host.hostname)
-        if ns and ns.records and #ns.records > 0 then
-            local ns_list = {}
-            for _, rec in ipairs(ns.records) do
-                table.insert(ns_list, rec.value)
-            end
-            table.insert(output, "NS: " .. table.concat(ns_list, ", "))
+
+        local mx = npe.dns.mx(target)
+        local mx_values = all_values(mx)
+        if #mx_values > 0 then
+            table.insert(output, "MX: " .. table.concat(mx_values, ", "))
+        end
+
+        local ns = npe.dns.ns(target)
+        local ns_values = all_values(ns)
+        if #ns_values > 0 then
+            table.insert(output, "NS: " .. table.concat(ns_values, ", "))
         end
     end
-    
+
+    -- Reverse lookup only makes sense for an address literal; ignore failures
+    -- for names or addresses without PTR records.
+    if host.ip and host.ip ~= "" then
+        local ptr = npe.dns.reverse(host.ip)
+        local ptr_values = all_values(ptr)
+        if #ptr_values > 0 then
+            table.insert(output, "PTR: " .. ptr_values[1])
+        end
+    end
+
     if #output > 0 then
         return table.concat(output, "\n")
     end
-    return nil
+    return "No DNS records found for " .. tostring(target or host.ip or "target")
 end

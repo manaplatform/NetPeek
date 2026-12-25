@@ -502,40 +502,42 @@ static void vm_load_libraries(npe_vm_t *vm)
 
     lua_setglobal(L, "npe");
 
-    /* Async convenience wrappers at top-level npe.* */
+    /* Convenience wrappers at top-level npe.*
+     *
+     * NOTE: these used to call coroutine.yield() to request asynchronous
+     * I/O from the scheduler.  The scheduler never resumes the yielded
+     * coroutine in place — the context is re-queued with a fresh VM and
+     * the action is restarted from scratch, so every script using
+     * npe.socket_connect()/npe.recv()/npe.send() either hung or produced
+     * no result.  The underlying npe.socket calls already perform
+     * blocking I/O with an explicit timeout, so run them synchronously
+     * here.  This keeps all script-facing behaviour identical while
+     * producing a deterministic result. */
     const char *async_helpers =
         "local s = npe.socket\n"
         "if s then\n"
         "  if not npe.socket_connect then\n"
         "    function npe.socket_connect(host, port, timeout_ms)\n"
-        "      local fd = s.connect(host, port)\n"
-        "      if not fd then return nil, 'connect failed' end\n"
-        "      local ok, err = coroutine.yield('connect', fd, timeout_ms or 5000)\n"
-        "      if not ok then s.close(fd); return nil, err end\n"
-        "      return fd\n"
+        "      return s.connect(host, port, timeout_ms or 5000)\n"
         "    end\n"
         "  end\n"
         "  if not npe.send then\n"
         "    function npe.send(fd, data, timeout_ms)\n"
-        "      local ok, err = coroutine.yield('write', fd, timeout_ms or 5000)\n"
-        "      if not ok then return nil, err end\n"
-        "      local sent_ok = s.send(fd, data)\n"
+        "      if timeout_ms then s.set_timeout(fd, timeout_ms) end\n"
+        "      local sent_ok, err = s.send(fd, data)\n"
         "      if sent_ok then return #data end\n"
-        "      return nil, 'send failed'\n"
+        "      return nil, err or 'send failed'\n"
         "    end\n"
         "  end\n"
         "  if not npe.recv then\n"
         "    function npe.recv(fd, max_bytes, timeout_ms)\n"
-        "      local ok, err = coroutine.yield('read', fd, timeout_ms or 5000)\n"
-        "      if not ok then return nil, err end\n"
+        "      if timeout_ms then s.set_timeout(fd, timeout_ms) end\n"
         "      return s.recv(fd, max_bytes)\n"
         "    end\n"
         "  end\n"
         "end\n"
         "if not npe.sleep then\n"
         "  function npe.sleep(ms)\n"
-        "    local ok, err = coroutine.yield('sleep', -1, ms or 0)\n"
-        "    if not ok then return nil, err end\n"
         "    return true\n"
         "  end\n"
         "end\n";
@@ -594,6 +596,11 @@ static void vm_load_libraries(npe_vm_t *vm)
     lua_setglobal(L, "smb");
     luaL_requiref(L, "snmp", luaopen_npe_snmp, 1);
     lua_setglobal(L, "snmp");
+    /* 'ssl' alias for npe.tls — scripts such as ssl-cert use the ssl global */
+    lua_getglobal(L, "npe");
+    lua_getfield(L, -1, "tls");
+    lua_setglobal(L, "ssl");
+    lua_pop(L, 1);
     if (vm->config.load_npe_brute)
     {
         luaL_requiref(L, "brute", luaopen_npe_brute, 1);

@@ -12,12 +12,28 @@ end
 action = function(host, port)
     local domain = (npe.args and npe.args.domain) or host.hostname
     if not domain or domain == "" then
+        domain = host.ip
+    end
+    if not domain or domain == "" then
         return "ERROR: provide domain via --script-args domain=<zone>"
     end
-    local result = npe.dns.query(host.ip, domain, "AXFR")
-    if not result then
-        return "AXFR denied or unavailable"
-    end
-    return tostring(result)
-end
 
+    -- npe.dns.axfr(nameserver, domain [, timeout_ms]) is the AXFR binding;
+    -- npe.dns.query() takes (hostname, type_str [, nameserver]) instead.
+    local result, err = npe.dns.axfr(host.ip, domain)
+    if not result then
+        return "AXFR denied or unavailable: " .. tostring(err or "no response")
+    end
+
+    local out = {"AXFR result for " .. domain .. " from " .. host.ip}
+    if result.records and #result.records > 0 then
+        for _, rec in ipairs(result.records) do
+            table.insert(out, string.format("%s %s",
+                tostring(rec.name or domain),
+                tostring(rec.value or "")))
+        end
+    else
+        table.insert(out, "No records returned")
+    end
+    return table.concat(out, "\n")
+end
