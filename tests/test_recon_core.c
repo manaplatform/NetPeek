@@ -3,7 +3,9 @@
 #include "recon/context.h"
 #include "recon/evidence.h"
 #include "recon/graph.h"
+#include "recon/module.h"
 #include "recon/query.h"
+#include "recon/recon.h"
 
 static void test_recon_context_lifecycle(void)
 {
@@ -261,6 +263,75 @@ static void test_os_detect_port_discovery_stats_ingest(void)
 /* Defined in src/recon/submodules/scanner/scanner.c */
 np_status_t np_scan_os_detect_run_target(np_config_t *cfg, uint32_t target_idx);
 
+/*
+ * Regression: the OS-detect pipeline must reuse the ports the recon module
+ * already enumerated instead of running its own top-1000 sweep. Before the
+ * fix, the os-detect full-scan path called stage_port_discovery with no
+ * pre-discovered ports, which spawned NUM_SCAN_THREADS blocking connects per
+ * target and dominated scan time.
+ */
+static void test_os_detect_full_scan_reuses_recon_ports(void)
+{
+    np_config_t *cfg = np_config_create();
+    ASSERT_TRUE(cfg != NULL);
+
+    cfg->os_detect = true;
+    cfg->recon_subcommand = "os-detect";
+    cfg->target_count = 1;
+    cfg->targets = calloc(1, sizeof(np_target_t));
+    ASSERT_TRUE(cfg->targets != NULL);
+
+    np_target_t *tgt = &cfg->targets[0];
+    strncpy(tgt->hostname, "localhost", sizeof(tgt->hostname) - 1);
+    strncpy(tgt->ip, "127.0.0.1", sizeof(tgt->ip) - 1);
+    tgt->host_discovered = true;
+    tgt->host_up = true;
+
+    /* Ports as the recon ENUM stage would leave them. */
+    uint16_t open_ports[] = {22, 80, 443};
+    tgt->port_count = 3;
+    tgt->results = calloc(3, sizeof(np_port_result_t));
+    ASSERT_TRUE(tgt->results != NULL);
+    for (int i = 0; i < 3; i++)
+    {
+        tgt->results[i].port = open_ports[i];
+        tgt->results[i].state = NP_PORT_OPEN;
+        strncpy(tgt->results[i].proto, "tcp", sizeof(tgt->results[i].proto) - 1);
+    }
+
+    np_recon_context_t *ctx = np_recon_create(cfg);
+    ASSERT_TRUE(ctx != NULL);
+
+    ASSERT_EQ_INT(NP_OK, (int)np_recon_register_builtin_modules(ctx));
+    ASSERT_EQ_INT(NP_OK, (int)np_module_run_stage(ctx, NP_STAGE_FINGERPRINT));
+
+    /*
+     * The fingerprint stage must report the recon-discovered ports rather than
+     * an empty set, proving the OS pipeline consumed them instead of running
+     * its own port sweep.
+     */
+    ASSERT_EQ_INT(3, (int)tgt->os_result.open_port_count);
+    ASSERT_EQ_INT(22, (int)tgt->os_result.open_ports[0]);
+    ASSERT_EQ_INT(80, (int)tgt->os_result.open_ports[1]);
+    ASSERT_EQ_INT(443, (int)tgt->os_result.open_ports[2]);
+    ASSERT_EQ_INT(22, (int)tgt->os_result.port_used);
+
+    /* The reused enumeration must reach the recon graph as services. */
+    np_host_view_t *hosts = NULL;
+    uint32_t host_cnt = np_query_hosts(ctx, &hosts);
+    ASSERT_EQ_INT(1, (int)host_cnt);
+    ASSERT_TRUE(hosts != NULL);
+
+    np_service_view_t *services = NULL;
+    uint32_t svc_cnt = np_query_services(ctx, hosts[0].id, &services);
+    ASSERT_EQ_INT(3, (int)svc_cnt);
+
+    np_query_free(services);
+    np_query_free(hosts);
+    np_recon_destroy(ctx);
+    np_config_destroy(cfg);
+}
+
 /* Regression: open ports from the port-discovery results must reach the
  * OS pipeline. Previously the handoff passed NULL ports, so the pipeline
  * logged open_ports=0 and the OS result carried no open-port data. */
@@ -312,4 +383,5 @@ void register_recon_core_tests(void)
     NP_REGISTER(test_recon_query_services_uses_per_service_proto);
     NP_REGISTER(test_os_detect_port_discovery_stats_ingest);
     NP_REGISTER(test_os_detect_open_port_handoff_from_scan_results);
+    NP_REGISTER(test_os_detect_full_scan_reuses_recon_ports);
 }

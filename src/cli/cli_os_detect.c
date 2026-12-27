@@ -13,11 +13,8 @@
 #include "help.h"
 #include "logger.h"
 #include "ports.h"
-#include "runtime/stats.h"
 #include "recon/recon.h"
 #include "recon/output.h"
-#include "recon/submodules/os_detect/os_pipeline_priv.h"
-#include "recon/submodules/os_detect/os_detect_pipeline.h"
 
 static volatile sig_atomic_t interrupted = 0;
 
@@ -30,6 +27,61 @@ static void handle_sigint(int sig)
 static void os_detect_usage(const char *prog)
 {
     np_help_print_os_detect_usage(prog, stderr);
+}
+
+/*
+ * Default port list for the recon enumeration stage. Kept in sync with the
+ * other CLI entry points (args.c / cli_route.c) so `os-detect` scans the same
+ * service set the recon pipeline uses.
+ */
+static void os_detect_set_default_ports(np_port_spec_t *ports)
+{
+    if (!ports)
+        return;
+
+    ports->count = 0;
+    for (uint32_t i = 0; i < np_top_ports_count; i++)
+    {
+        if (ports->count >= NP_MAX_PORT_RANGES)
+            break;
+
+        ports->ranges[ports->count].start = np_top_ports_top_1000[i];
+        ports->ranges[ports->count].end = np_top_ports_top_1000[i];
+        ports->count++;
+    }
+}
+
+/*
+ * Pick the primary OS-probe port from the ports the recon scanner already
+ * enumerated, preferring well-known services for fingerprint quality.
+ */
+static uint16_t os_detect_pick_open_port(const np_target_t *target)
+{
+    if (!target || !target->results)
+        return 0;
+
+    static const uint16_t preferred[] = {80, 443, 22, 8080, 25, 21};
+    const size_t preferred_count = sizeof(preferred) / sizeof(preferred[0]);
+
+    for (size_t p = 0; p < preferred_count; p++)
+    {
+        for (uint32_t i = 0; i < target->port_count; i++)
+        {
+            const np_port_result_t *res = &target->results[i];
+            if (res->port == preferred[p] &&
+                (res->state == NP_PORT_OPEN || res->state == NP_PORT_OPEN_FILTERED))
+                return res->port;
+        }
+    }
+
+    for (uint32_t i = 0; i < target->port_count; i++)
+    {
+        const np_port_result_t *res = &target->results[i];
+        if (res->state == NP_PORT_OPEN || res->state == NP_PORT_OPEN_FILTERED)
+            return res->port;
+    }
+
+    return 0;
 }
 
 static int resolve_target(const char *host, char *out_ip, size_t out_ip_len)
@@ -210,6 +262,27 @@ int cmd_os_detect(int argc, char **argv)
     np_target_t *tgt = &cfg->targets[0];
     strncpy(tgt->hostname, target, sizeof(tgt->hostname) - 1);
     strncpy(tgt->ip, ip, sizeof(tgt->ip) - 1);
+
+    /*
+     * The recon scanner connects through the resolved sockaddr (not the ip
+     * string), so populate it here. Without this the reused ENUM stage would
+     * scan 0.0.0.0 and no host would ever be fingerprinted.
+     */
+    struct in_addr addr4;
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET, ip, &addr4) == 1)
+    {
+        tgt->is_ipv6 = false;
+        tgt->addr4.sin_family = AF_INET;
+        tgt->addr4.sin_addr = addr4;
+    }
+    else if (inet_pton(AF_INET6, ip, &addr6) == 1)
+    {
+        tgt->is_ipv6 = true;
+        tgt->addr6.sin6_family = AF_INET6;
+        tgt->addr6.sin6_addr = addr6;
+    }
+
     tgt->host_discovered = true;
     tgt->host_up = true;
     strncpy(tgt->host_reason, "os-detect", sizeof(tgt->host_reason) - 1);
@@ -232,68 +305,53 @@ int cmd_os_detect(int argc, char **argv)
     /* Ingest host discovery into graph and stats */
     (void)np_recon_graph_ingest_discovery(ctx);
     ctx->hosts_seen = 1;
-    np_stats_set_hosts_total(1);
-    np_stats_inc_hosts_completed();
 
-    /* Step 1: First find open ports with port discovery pipeline */
+    /*
+     * Step 1: Enumerate open ports through the recon module.
+     *
+     * The os-detect path used to run its own port sweep here
+     * (stage_port_discovery), which spawned NUM_SCAN_THREADS blocking
+     * connects per target on top of the port scan the recon scanner
+     * already performs. Reusing the recon ENUM stage removes that
+     * duplicated probing; the OS pipeline then consumes the ports the
+     * scanner discovered instead of rediscovering them.
+     */
+    if (cfg->ports.count == 0)
+    {
+        if (port != 0)
+        {
+            /* User named the probe port explicitly; nothing else to scan. */
+            cfg->ports.ranges[0].start = port;
+            cfg->ports.ranges[0].end = port;
+            cfg->ports.count = 1;
+        }
+        else
+        {
+            os_detect_set_default_ports(&cfg->ports);
+        }
+    }
+
+    rc = np_module_run_stage(ctx, NP_STAGE_ENUM);
+    if (rc != NP_OK)
+    {
+        np_recon_destroy(ctx);
+        np_config_destroy(cfg);
+        return 1;
+    }
+
+    /* Step 2: Hand the recon-discovered primary port to the OS pipeline. */
     uint16_t primary_open_port = port;
-    uint16_t discovered_ports[NP_PIPELINE_MAX_OPEN_PORTS];
-    uint32_t discovered_count = 0;
+    if (primary_open_port == 0)
+        primary_open_port = os_detect_pick_open_port(tgt);
 
     if (primary_open_port == 0)
     {
-        np_pipeline_ctx_t pctx;
-        memset(&pctx, 0, sizeof(pctx));
-        strncpy(pctx.target_ip, tgt->ip, sizeof(pctx.target_ip) - 1);
-        pctx.user_port = 0;
-        pctx.config = cfg;
-
-        if (stage_port_discovery(&pctx) == 0 && pctx.open_port_count > 0)
-        {
-            discovered_count = pctx.open_port_count;
-            primary_open_port = pctx.primary_open_port;
-            for (uint32_t i = 0; i < discovered_count && i < NP_PIPELINE_MAX_OPEN_PORTS; i++)
-                discovered_ports[i] = pctx.open_ports[i];
-        }
-    }
-    else
-    {
-        discovered_ports[0] = primary_open_port;
-        discovered_count = 1;
+        np_error(NP_ERR_RUNTIME,
+                 "[!] No open ports discovered for %s; OS fingerprint quality will be limited\n",
+                 tgt->ip);
     }
 
-    /* Step 2: Then add that in stats and graph */
-    if (discovered_count > 0)
-    {
-        tgt->port_count = discovered_count;
-        tgt->results = calloc(discovered_count, sizeof(np_port_result_t));
-        if (tgt->results)
-        {
-            for (uint32_t i = 0; i < discovered_count; i++)
-            {
-                np_port_result_t *pr = &tgt->results[i];
-                pr->port = discovered_ports[i];
-                pr->state = NP_PORT_OPEN;
-                strncpy(pr->proto, "tcp", sizeof(pr->proto) - 1);
-                strncpy(pr->reason, "syn-ack", sizeof(pr->reason) - 1);
-                np_stats_inc_port_state(NP_PORT_OPEN);
-            }
-        }
-        (void)np_recon_graph_ingest_scan(ctx);
-    }
-
-    uint64_t pkts = np_top_ports_count;
-    if (pkts == 0)
-        pkts = 1000;
-    ctx->packets_sent += pkts;
-    np_stats_inc_pkts_sent(pkts);
-    if (discovered_count > 0)
-    {
-        ctx->packets_recv += discovered_count;
-        np_stats_inc_pkts_recv(discovered_count);
-    }
-
-    /* Step 3: And run OS detection with discovered primary open port */
+    /* Step 3: Run OS detection with the recon-discovered primary open port. */
     cfg->os_target_port = primary_open_port;
     rc = np_module_run_stage(ctx, NP_STAGE_FINGERPRINT);
     if (rc == NP_OK)

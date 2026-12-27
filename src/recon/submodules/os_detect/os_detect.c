@@ -1,7 +1,8 @@
 #include "recon/submodules/os_detect/os_detect.h"
 #include "recon/submodules/os_detect/os_detect_pipeline.h"
+#include "recon/submodules/os_detect/os_pipeline_config.h"
 #include "os_sigload.h"
-#include "os_port_discovery.h" /* Added for port discovery */
+#include "os_port_discovery.h" /* Fallback only: used when recon has no data */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,22 +280,78 @@ np_status_t np_os_detect_run(
 
         printf("Scanning %s...\n", t->ip);
 
-        /* Determine a valid open port instead of hardcoded 0 */
-        uint16_t probe_port = 80; /* Safe default fallback */
-        if (np_find_open_port(t->ip, &probe_port) == 0) {
-            if (cfg->verbose) {
-                printf("Discovered open port %u for OS fingerprinting probes.\n", probe_port);
-            }
-        } else {
-            if (cfg->verbose) {
-                printf("No open port discovered. Falling back to port %u. Confidence may be low.\n", probe_port);
+        /*
+         * Reuse the ports already enumerated by the recon module (the
+         * scanner/discovery stages fill t->results) instead of re-probing
+         * the target here. The old code swept the common-port list with
+         * serial 1500 ms connects per target, which is the dominant cost
+         * of an OS-detect full scan.
+         */
+        uint16_t open_ports[NP_PIPELINE_MAX_OPEN_PORTS];
+        uint32_t open_port_count = 0;
+        uint16_t probe_port = 0;
+
+        if (t->results)
+        {
+            for (uint32_t p = 0;
+                 p < t->port_count && open_port_count < NP_PIPELINE_MAX_OPEN_PORTS;
+                 p++)
+            {
+                np_port_state_t state = t->results[p].state;
+                if (state == NP_PORT_OPEN || state == NP_PORT_OPEN_FILTERED)
+                {
+                    if (probe_port == 0)
+                        probe_port = t->results[p].port;
+                    open_ports[open_port_count++] = t->results[p].port;
+                }
             }
         }
 
-        if (np_os_detect_pipeline_run(
+        if (probe_port == 0 && cfg->probe_ports && cfg->probe_port_count > 0)
+        {
+            /* Caller explicitly told us which ports to probe. */
+            probe_port = cfg->probe_ports[0];
+            for (uint32_t p = 0;
+                 p < cfg->probe_port_count && open_port_count < NP_PIPELINE_MAX_OPEN_PORTS;
+                 p++)
+                open_ports[open_port_count++] = cfg->probe_ports[p];
+        }
+
+        if (probe_port == 0)
+        {
+            /*
+             * No recon data available (e.g. -sn-only run with no enum
+             * results): fall back to the legacy single-port discovery so
+             * behavior is preserved, just not on the common path.
+             */
+            probe_port = 80; /* Safe default fallback */
+            if (np_find_open_port(t->ip, &probe_port) == 0) {
+                if (cfg->verbose) {
+                    printf("Discovered open port %u for OS fingerprinting probes.\n", probe_port);
+                }
+                open_ports[0] = probe_port;
+                open_port_count = 1;
+            } else {
+                probe_port = 80;
+                if (cfg->verbose) {
+                    printf("No open port discovered. Falling back to port %u. Confidence may be low.\n", probe_port);
+                }
+            }
+        }
+        else if (cfg->verbose)
+        {
+            printf("Reusing %u recon-discovered open port(s) for OS fingerprinting probes (primary %u).\n",
+                   open_port_count, probe_port);
+        }
+
+        if (np_os_detect_pipeline_run_ex(
                 t->ip,
                 probe_port,
+                open_port_count > 0 ? open_ports : NULL,
+                open_port_count,
+                0,
                 &db,
+                NULL,
                 res) >= 0)
         {
             np_select_family_first(res);
