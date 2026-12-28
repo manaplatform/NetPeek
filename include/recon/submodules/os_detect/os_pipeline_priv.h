@@ -50,6 +50,11 @@ typedef struct np_pipeline_ctx_s
     uint16_t primary_open_port;
     uint16_t closed_port;
 
+    /* Set when the port state came from the recon module's own scan. The
+     * top-1000 sweep below must not re-probe a target recon already
+     * enumerated; it duplicated recon's work and dominated full-scan time. */
+    bool ports_from_recon;
+
     /* === Stage 2: TCP Probing === */
     np_tcp_probe_set_t probe_results;
     np_tcp_fp_vector_t active_vector;
@@ -146,6 +151,10 @@ const char *guess_os_from_ttl(int ttl);
  *  Stage Function Declarations
  * ================================================================ */
 int stage_port_discovery(np_pipeline_ctx_t *ctx);
+
+/* Project the recon module's scan results into the pipeline port inputs. */
+void np_os_pipeline_load_recon_ports(np_pipeline_ctx_t *ctx,
+                                     const np_target_t *target);
 int stage_tcp_probes(np_pipeline_ctx_t *ctx);
 int stage_fingerprint_build(np_pipeline_ctx_t *ctx);
 int stage_fingerprint_match(np_pipeline_ctx_t *ctx);

@@ -49,27 +49,10 @@ static np_status_t os_fp_run_standalone(np_recon_context_t *ctx)
     np_os_result_t result;
     memset(&result, 0, sizeof(result));
 
-    uint16_t open_ports[NP_PIPELINE_MAX_OPEN_PORTS];
-    uint32_t open_count = 0;
-    if (target->port_count > 0 && target->results)
-    {
-        for (uint32_t i = 0; i < target->port_count && open_count < NP_PIPELINE_MAX_OPEN_PORTS; i++)
-        {
-            if (target->results[i].state == NP_PORT_OPEN || target->results[i].state == NP_PORT_OPEN_FILTERED)
-            {
-                open_ports[open_count++] = target->results[i].port;
-            }
-        }
-    }
-
-    np_status_t rc = np_os_detect_pipeline_run_ex(ip,
-                                                  ctx->cfg->os_target_port,
-                                                  open_count > 0 ? open_ports : NULL,
-                                                  open_count,
-                                                  0,
-                                                  &db,
-                                                  ctx->cfg,
-                                                  &result);
+    /* Consume the recon module's scan results (target->results) rather than
+     * re-projecting them here or letting the pipeline re-sweep the target. */
+    np_status_t rc = np_os_detect_pipeline_run_from_recon(
+        target, ctx->cfg->os_target_port, &db, ctx->cfg, &result);
     np_sigdb_free(&db);
     if (rc != NP_OK)
         return rc;

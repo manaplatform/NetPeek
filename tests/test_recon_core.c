@@ -1,6 +1,7 @@
 #include "test.h"
 
 #include "recon/context.h"
+#include "recon/submodules/os_detect/os_pipeline_priv.h"
 #include "recon/evidence.h"
 #include "recon/graph.h"
 #include "recon/module.h"
@@ -263,6 +264,91 @@ static void test_os_detect_port_discovery_stats_ingest(void)
 /* Defined in src/recon/submodules/scanner/scanner.c */
 np_status_t np_scan_os_detect_run_target(np_config_t *cfg, uint32_t target_idx);
 
+/* Defined in src/recon/submodules/os_detect/os_stages.c */
+void np_os_pipeline_load_recon_ports(np_pipeline_ctx_t *ctx,
+                                     const np_target_t *target);
+int stage_port_discovery(np_pipeline_ctx_t *ctx);
+
+/*
+ * Regression: the OS pipeline must project the recon module's scan results
+ * into its own inputs instead of re-probing the target. Open, open-filtered
+ * and closed states all carry information the pipeline previously obtained by
+ * scanning a second time.
+ */
+NP_TEST(test_os_pipeline_loads_recon_scan_state)
+{
+    np_target_t target;
+    memset(&target, 0, sizeof(target));
+    strncpy(target.ip, "192.0.2.1", sizeof(target.ip) - 1);
+
+    np_port_result_t ports[] = {
+        {0}, {0}, {0}, {0},
+    };
+    ports[0].port = 80;
+    ports[0].state = NP_PORT_CLOSED;
+    ports[1].port = 22;
+    ports[1].state = NP_PORT_OPEN;
+    ports[2].port = 443;
+    ports[2].state = NP_PORT_OPEN_FILTERED;
+    ports[3].port = 8080;
+    ports[3].state = NP_PORT_FILTERED;
+
+    target.results = ports;
+    target.port_count = 4;
+
+    np_pipeline_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    strncpy(ctx.target_ip, target.ip, sizeof(ctx.target_ip) - 1);
+
+    np_os_pipeline_load_recon_ports(&ctx, &target);
+
+    /* Open and open-filtered are probe candidates; filtered is not. */
+    ASSERT_EQ_INT(2, (int)ctx.open_port_count);
+    ASSERT_EQ_INT(22, (int)ctx.open_ports[0]);
+    ASSERT_EQ_INT(443, (int)ctx.open_ports[1]);
+
+    /* Primary chosen from the recon-discovered set, not an arbitrary port. */
+    ASSERT_TRUE(ctx.primary_open_port == 22 || ctx.primary_open_port == 443);
+
+    /* The closed port recon already proved is reused as the RST baseline,
+       which is what removes the extra serial closed-port probes. */
+    ASSERT_EQ_INT(80, (int)ctx.closed_port);
+    ASSERT_TRUE(ctx.ports_from_recon);
+}
+
+/*
+ * Regression for the dominant full-scan cost: when the recon scan enumerated a
+ * target but found no usable open port, stage_port_discovery used to launch its
+ * own sweep of the top-1000 ports (NUM_SCAN_THREADS blocking connects) on work
+ * recon had just finished. That must now be skipped.
+ */
+NP_TEST(test_os_detect_skips_duplicate_sweep_after_recon)
+{
+    np_pipeline_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    strncpy(ctx.target_ip, "192.0.2.1", sizeof(ctx.target_ip) - 1);
+
+    /* Recon enumerated this target and found nothing open. */
+    ctx.ports_from_recon = true;
+    ctx.open_port_count = 0;
+
+    struct timespec start;
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int rc = stage_port_discovery(&ctx);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+
+    /* No ports discovered and, crucially, no second scan performed. */
+    ASSERT_EQ_INT(-1, rc);
+    ASSERT_EQ_INT(0, (int)ctx.open_port_count);
+
+    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000L +
+                      (end.tv_nsec - start.tv_nsec) / 1000000L;
+
+    /* The suppressed sweep blocked on ~1s of connect timeouts per target. */
+    ASSERT_TRUE(elapsed_ms < 200);
+}
+
 /*
  * Regression: the OS-detect pipeline must reuse the ports the recon module
  * already enumerated instead of running its own top-1000 sweep. Before the
@@ -384,4 +470,6 @@ void register_recon_core_tests(void)
     NP_REGISTER(test_os_detect_port_discovery_stats_ingest);
     NP_REGISTER(test_os_detect_open_port_handoff_from_scan_results);
     NP_REGISTER(test_os_detect_full_scan_reuses_recon_ports);
+    NP_REGISTER(test_os_pipeline_loads_recon_scan_state);
+    NP_REGISTER(test_os_detect_skips_duplicate_sweep_after_recon);
 }
