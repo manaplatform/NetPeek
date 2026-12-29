@@ -159,8 +159,17 @@ void np_os_detect_result_print(
 void np_os_detect_result_free(
     np_os_result_t *result);
 
+/*
+ * Consume ports a completed scan already classified.
+ * Callable on its own; the scanner does not invoke this.
+ */
+np_status_t np_scan_os_detect_run_target(np_config_t *cfg,
+                                         uint32_t target_idx);
+np_status_t np_scan_os_detect_run(np_config_t *cfg,
+                                  volatile sig_atomic_t *interrupted);
+
 /* ═══════════════════════════════════════════════════════
- *  Low-level helpers used by scan engine
+ *  Low-level helpers used by the OS detection module
  * ═══════════════════════════════════════════════════════ */
 
 int np_tcp_fingerprint(

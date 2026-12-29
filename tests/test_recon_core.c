@@ -261,7 +261,7 @@ static void test_os_detect_port_discovery_stats_ingest(void)
     np_config_destroy(cfg);
 }
 
-/* Defined in src/recon/submodules/scanner/scanner.c */
+/* Defined in src/recon/submodules/os_detect/os_from_recon.c */
 np_status_t np_scan_os_detect_run_target(np_config_t *cfg, uint32_t target_idx);
 
 /* Defined in src/recon/submodules/os_detect/os_stages.c */
@@ -418,9 +418,53 @@ static void test_os_detect_full_scan_reuses_recon_ports(void)
     np_config_destroy(cfg);
 }
 
-/* Regression: open ports from the port-discovery results must reach the
- * OS pipeline. Previously the handoff passed NULL ports, so the pipeline
- * logged open_ports=0 and the OS result carried no open-port data. */
+/*
+ * A default scan does not run OS detection. The os_detect module is invoked
+ * only when the caller asks for it; the scan pipeline must leave OS results
+ * empty when os_detect, service versioning, and TLS enrichment are off.
+ */
+static void test_default_scan_skips_os_detect(void)
+{
+    np_config_t *cfg = np_config_create();
+    ASSERT_TRUE(cfg != NULL);
+    ASSERT_TRUE(!cfg->os_detect);
+    ASSERT_TRUE(!cfg->service_version_detect);
+    ASSERT_TRUE(!cfg->tls_info);
+
+    cfg->recon_subcommand = "scan";
+    cfg->target_count = 1;
+    cfg->targets = calloc(1, sizeof(np_target_t));
+    ASSERT_TRUE(cfg->targets != NULL);
+
+    np_target_t *tgt = &cfg->targets[0];
+    strncpy(tgt->hostname, "localhost", sizeof(tgt->hostname) - 1);
+    strncpy(tgt->ip, "127.0.0.1", sizeof(tgt->ip) - 1);
+    tgt->host_discovered = true;
+    tgt->host_up = true;
+    tgt->port_count = 1;
+    tgt->results = calloc(1, sizeof(np_port_result_t));
+    ASSERT_TRUE(tgt->results != NULL);
+    tgt->results[0].port = 22;
+    tgt->results[0].state = NP_PORT_OPEN;
+    strncpy(tgt->results[0].proto, "tcp", sizeof(tgt->results[0].proto) - 1);
+
+    np_recon_context_t *ctx = np_recon_create(cfg);
+    ASSERT_TRUE(ctx != NULL);
+    ASSERT_EQ_INT(NP_OK, (int)np_recon_register_builtin_modules(ctx));
+    ASSERT_EQ_INT(NP_OK, (int)np_module_run_stage(ctx, NP_STAGE_FINGERPRINT));
+    ASSERT_EQ_INT(NP_OK, (int)np_module_run_stage(ctx, NP_STAGE_ENRICH));
+
+    ASSERT_TRUE(!tgt->os_result_valid);
+    ASSERT_EQ_INT(0, (int)tgt->os_result.open_port_count);
+    ASSERT_TRUE(tgt->os_result.best_os[0] == '\0');
+
+    np_recon_destroy(ctx);
+    np_config_destroy(cfg);
+}
+
+/* Explicit OS detection, not the default scan, consumes ports the scan
+ * already classified. Previously the handoff passed NULL ports, so the
+ * pipeline logged open_ports=0 and the OS result carried no open-port data. */
 static void test_os_detect_open_port_handoff_from_scan_results(void)
 {
     np_config_t *cfg = np_config_create();
@@ -451,8 +495,7 @@ static void test_os_detect_open_port_handoff_from_scan_results(void)
 
     (void)np_scan_os_detect_run_target(cfg, 0);
 
-    /* The three open ports discovered by the scan must be visible to the
-     * OS pipeline, not dropped at the scanner -> pipeline handoff. */
+    /* The three open ports must be visible to the separate os_detect module. */
     ASSERT_EQ_INT(3, tgt->os_result.open_port_count);
     ASSERT_EQ_INT(22, (int)tgt->os_result.open_ports[0]);
     ASSERT_EQ_INT(80, (int)tgt->os_result.open_ports[1]);
@@ -468,6 +511,7 @@ void register_recon_core_tests(void)
     NP_REGISTER(test_recon_graph_service_sync_from_targets);
     NP_REGISTER(test_recon_query_services_uses_per_service_proto);
     NP_REGISTER(test_os_detect_port_discovery_stats_ingest);
+    NP_REGISTER(test_default_scan_skips_os_detect);
     NP_REGISTER(test_os_detect_open_port_handoff_from_scan_results);
     NP_REGISTER(test_os_detect_full_scan_reuses_recon_ports);
     NP_REGISTER(test_os_pipeline_loads_recon_scan_state);

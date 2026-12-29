@@ -9,7 +9,6 @@
 #include "recon/submodules/os_detect/os_detect_pipeline.h"
 #include "recon/submodules/os_detect/os_pipeline_config.h"
 #include "recon/submodules/os_detect/os_sigload.h"
-#include "recon/submodules/scanner/scanner_internal.h"
 
 static np_target_t *os_target(np_config_t *cfg)
 {
