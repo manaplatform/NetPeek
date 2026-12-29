@@ -228,6 +228,12 @@ static void pipeline_copy_open_ports(const np_pipeline_ctx_t *ctx,
 /* ============================================================
    Pipeline Entry (FULL LOGGING)
    ============================================================ */
+/* Runs the detection stages against an already-prepared context. Shared by
+   the address-based entry and the recon-driven entry below so OS detection
+   never needs its own scan path. */
+static np_status_t pipeline_execute(np_pipeline_ctx_t *ctx,
+                                    np_os_result_t *result);
+
 np_status_t np_os_detect_pipeline_run_ex(
     const char *target_ip,
     uint16_t port,
@@ -262,18 +268,30 @@ np_status_t np_os_detect_pipeline_run_ex(
             ctx.primary_open_port = port;
         else
             ctx.primary_open_port = ctx.open_ports[0];
+        /* Ports came from a caller-owned scan (the recon module), so Stage 1
+         * must not launch a second sweep of its own. */
+        ctx.ports_from_recon = true;
     }
 
+    return pipeline_execute(&ctx, result);
+}
+
+/* ============================================================
+   Stage Execution (shared by all pipeline entries)
+   ============================================================ */
+static np_status_t pipeline_execute(np_pipeline_ctx_t *ctx,
+                                    np_os_result_t *result)
+{
     /* ============= Localhost Shortcut ============= */
-    detect_localhost_os(&ctx);
-    if (ctx.is_localhost)
+    detect_localhost_os(ctx);
+    if (ctx->is_localhost)
     {
         pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
                  "Localhost detected, skipping deep scan");
         if (result)
         {
-            *result = ctx.os_result;
-            pipeline_copy_open_ports(&ctx, result);
+            *result = ctx->os_result;
+            pipeline_copy_open_ports(ctx, result);
         }
         return 0;
     }
@@ -282,7 +300,7 @@ np_status_t np_os_detect_pipeline_run_ex(
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Stage 1: Port discovery starting");
 
-    if (stage_port_discovery(&ctx) != 0)
+    if (stage_port_discovery(ctx) != 0)
     {
         pipe_log(NP_PIPE_LOG_WARN, LOG_STAGE,
                  "Port discovery failed or no open ports");
@@ -291,14 +309,14 @@ np_status_t np_os_detect_pipeline_run_ex(
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Port discovery complete: open_count=%u "
              "primary=%u",
-             ctx.open_port_count,
-             ctx.primary_open_port);
+             ctx->open_port_count,
+             ctx->primary_open_port);
 
     /* ============= Stage 2: TCP Probes ============= */
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Stage 2: TCP probe execution starting");
 
-    if (stage_tcp_probes(&ctx) != 0 || !ctx.probes_valid)
+    if (stage_tcp_probes(ctx) != 0 || !ctx->probes_valid)
     {
         pipe_log(NP_PIPE_LOG_WARN, LOG_STAGE,
                  "TCP probes failed or insufficient responses; continuing to banner and heuristic stages");
@@ -307,17 +325,17 @@ np_status_t np_os_detect_pipeline_run_ex(
     {
         pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
                  "TCP probes complete: responses=%u",
-                 ctx.probe_response_count);
+                 ctx->probe_response_count);
     }
 
     /* ============= Stage 3: Fingerprint Build ============= */
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Stage 3: Building fingerprint");
 
-    if (ctx.probes_valid)
+    if (ctx->probes_valid)
     {
-        if (stage_fingerprint_build(&ctx) != 0
-            || !ctx.fingerprint_valid)
+        if (stage_fingerprint_build(ctx) != 0
+            || !ctx->fingerprint_valid)
         {
             pipe_log(NP_PIPE_LOG_WARN, LOG_STAGE,
                      "Fingerprint build failed");
@@ -338,52 +356,127 @@ np_status_t np_os_detect_pipeline_run_ex(
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Stage 4+5: Parallel FP match + banner grab");
 
-    if (np_pipeline_run_parallel_stages(&ctx) != 0)
+    if (np_pipeline_run_parallel_stages(ctx) != 0)
     {
         pipe_log(NP_PIPE_LOG_ERR, LOG_STAGE,
                  "Parallel stages failed");
         goto done;
     }
 
-    if (ctx.fp_valid)
+    if (ctx->fp_valid)
     {
         pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
                  "Fingerprint match: %s (score=%u)",
-                 ctx.candidates[0].os_name,
-                 ctx.fp_score);
+                 ctx->candidates[0].os_name,
+                 ctx->fp_score);
     }
 
-    if (ctx.banner_valid)
+    if (ctx->banner_valid)
     {
         pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
                  "Banner match: %s (confidence=%.2f)",
-                 ctx.banner_os_name,
-                 ctx.banner_confidence);
+                 ctx->banner_os_name,
+                 ctx->banner_confidence);
     }
 
     /* ============= Stage 6: Confidence Fusion ============= */
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Stage 6: Confidence fusion");
 
-    stage_confidence_fusion(&ctx);
+    stage_confidence_fusion(ctx);
 
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "Final result: OS=%s confidence=%.2f%%",
-             ctx.os_result.best_os[0]
-                 ? ctx.os_result.best_os : "Unknown",
-             ctx.os_result.best_confidence);
+             ctx->os_result.best_os[0]
+                 ? ctx->os_result.best_os : "Unknown",
+             ctx->os_result.best_confidence);
 
 done:
     if (result)
     {
-        *result = ctx.os_result;
-        pipeline_copy_open_ports(&ctx, result);
+        *result = ctx->os_result;
+        pipeline_copy_open_ports(ctx, result);
     }
 
     pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
              "OS detection pipeline finished");
 
     return 0;
+}
+
+/* ============================================================
+   Recon-driven Entry (scan -> recon module)
+   ============================================================ */
+np_status_t np_os_detect_pipeline_run_from_recon(const np_target_t *target,
+                                                 uint16_t user_port,
+                                                 const np_os_sigdb_t *sigdb,
+                                                 const np_config_t *config,
+                                                 np_os_result_t *result)
+{
+    if (!target || !result)
+        return NP_STATUS_ERR;
+
+    char ip[INET6_ADDRSTRLEN];
+    ip[0] = '\0';
+
+    if (target->ip[0])
+    {
+        strncpy(ip, target->ip, sizeof(ip) - 1);
+        ip[sizeof(ip) - 1] = '\0';
+    }
+    else if (target->is_ipv6 && target->addr6.sin6_family == AF_INET6)
+        inet_ntop(AF_INET6, &target->addr6.sin6_addr, ip, sizeof(ip));
+    else if (!target->is_ipv6 && target->addr4.sin_family == AF_INET)
+        inet_ntop(AF_INET, &target->addr4.sin_addr, ip, sizeof(ip));
+    else if (target->hostname[0])
+    {
+        /* Unresolved standalone target: keep the previous hostname behaviour. */
+        strncpy(ip, target->hostname, sizeof(ip) - 1);
+        ip[sizeof(ip) - 1] = '\0';
+    }
+
+    if (!ip[0])
+        return NP_STATUS_ERR;
+
+    np_pipeline_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    strncpy(ctx.target_ip, ip, sizeof(ctx.target_ip) - 1);
+
+    ctx.user_port = user_port;
+    ctx.db        = sigdb;
+    ctx.config    = (void *)config;
+
+    /* Consume the recon module's scan output instead of re-scanning: open
+     * ports supply the probe targets, closed ports supply the RST baseline
+     * that Stage 1 would otherwise probe for. */
+    np_os_pipeline_load_recon_ports(&ctx, target);
+
+    pipe_log(NP_PIPE_LOG_INFO, LOG_STAGE,
+             "OS detection reusing recon scan for %s: open=%u primary=%u "
+             "closed=%u",
+             ip, ctx.open_port_count, ctx.primary_open_port, ctx.closed_port);
+
+    if (ctx.db)
+        return pipeline_execute(&ctx, result);
+
+    /* No caller-supplied DB: load the builtin signatures, matching the
+     * behaviour of the address-based entry points. */
+    np_os_sigdb_t loaded_db;
+    np_sigdb_init(&loaded_db);
+
+    if (np_sigdb_merge_builtin(&loaded_db) != 0)
+    {
+        pipe_log(NP_PIPE_LOG_ERR, LOG_STAGE,
+                 "Failed to initialize builtin signature DB");
+        np_sigdb_free(&loaded_db);
+        return NP_STATUS_ERR;
+    }
+
+    ctx.db = &loaded_db;
+    np_status_t st = pipeline_execute(&ctx, result);
+
+    np_sigdb_free(&loaded_db);
+    return st;
 }
 
 np_status_t np_os_detect_pipeline_run(

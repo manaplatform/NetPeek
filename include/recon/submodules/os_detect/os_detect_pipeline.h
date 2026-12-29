@@ -68,6 +68,31 @@ np_status_t np_os_detect_pipeline_auto(const char *target_ip,
                                        np_os_result_t *result);
 
 /**
+ * @brief Runs OS detection on the ports the recon module already scanned.
+ *
+ * Instead of letting the pipeline re-discover ports, this consumes the
+ * recon target record (target->results, filled by the SYN/connect/UDP scan
+ * stage): open ports, a primary probe port and a confirmed closed port.
+ * Passing the closed port removes the extra serial closed-port probes, and
+ * marking the inputs as recon-derived suppresses the private top-1000 sweep
+ * that previously spawned NUM_SCAN_THREADS blocking connects per target.
+ *
+ * Raw-socket and privilege decisions stay with the scanner/recon layer; this
+ * entry only performs unprivileged TCP connects against already-known state.
+ *
+ * @param target Recon target whose scan results supply the port state.
+ * @param user_port Explicit port from configuration, or 0.
+ * @param sigdb Loaded signature DB. NULL loads the builtin DB.
+ * @param config Project config, used for timeouts. May be NULL.
+ * @param result Result struct to fill.
+ */
+np_status_t np_os_detect_pipeline_run_from_recon(const np_target_t *target,
+                                                 uint16_t user_port,
+                                                 const np_os_sigdb_t *sigdb,
+                                                 const np_config_t *config,
+                                                 np_os_result_t *result);
+
+/**
  * @brief A quick, one-shot detection wrapper for simple use cases.
  *
  * @param target_ip The IP address of the target host.

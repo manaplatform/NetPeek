@@ -1,12 +1,7 @@
 #include "scanner_internal.h"
 #include "scanner_parallel.h"
-#include "service_version.h"
-#include "service_detect.h"
-#include "tls_probe.h"
 #include "thread_pool.h"
 #include "runtime/full_runtime.h"
-#include "recon/submodules/os_detect/os_detect_pipeline.h"
-#include "recon/submodules/os_detect/os_pipeline_config.h"
 #include "netpeek.h"
 #include "syn_sender.h"
 #include "runtime/stats.h"
@@ -146,23 +141,6 @@ static np_port_state_t np_default_noresp_state(np_scan_type_t scan_type)
     }
 }
 
-static bool np_target_os_detect_skipped(const np_config_t *cfg,
-                                        const np_target_t *target)
-{
-    if (!cfg || !target)
-        return true;
-
-    if (target->is_ipv6)
-        return true;
-
-    if (cfg->host_discovery_mode == NP_HOST_DISCOVERY_DEFAULT &&
-        cfg->host_discovery_done &&
-        !target->host_up)
-        return true;
-
-    return false;
-}
-
 static void np_target_ip_string(const np_target_t *target,
                                 char *out,
                                 size_t out_len)
@@ -183,21 +161,6 @@ static void np_target_ip_string(const np_target_t *target,
         inet_ntop(AF_INET6, &target->addr6.sin6_addr, out, out_len);
     else
         inet_ntop(AF_INET, &target->addr4.sin_addr, out, out_len);
-}
-
-static uint16_t np_pick_os_probe_port(const np_target_t *target)
-{
-    if (!target || !target->results)
-        return 0;
-
-    for (uint32_t i = 0; i < target->port_count; i++)
-    {
-        np_port_state_t state = target->results[i].state;
-        if (state == NP_PORT_OPEN || state == NP_PORT_OPEN_FILTERED)
-            return target->results[i].port;
-    }
-
-    return 0;
 }
 
 static void np_append_port_csv(char *buf, size_t cap, uint16_t port, uint32_t *count)
@@ -257,162 +220,6 @@ static void np_print_udp_host_summary(const np_target_t *target)
              host[0] ? host : "unknown",
              open_count ? open_list : "none",
              closed_count ? closed_list : "none");
-}
-
-np_status_t np_scan_os_detect_run_target(np_config_t *cfg,
-                                         uint32_t target_idx)
-{
-    if (!cfg || target_idx >= cfg->target_count)
-        return NP_ERR_ARGS;
-
-    np_target_t *target = &cfg->targets[target_idx];
-    if (np_target_os_detect_skipped(cfg, target))
-        return NP_OK;
-
-    char ip[INET6_ADDRSTRLEN];
-    np_target_ip_string(target, ip, sizeof(ip));
-    if (ip[0] == 0)
-        return NP_OK;
-
-    uint16_t port = np_pick_os_probe_port(target);
-
-    np_os_result_t previous = target->os_result;
-    np_os_result_t active;
-    memset(&active, 0, sizeof(active));
-
-    /* Hand the SYN/connect scan's open ports to the OS pipeline. Without
-     * this, the pipeline re-runs discovery with no ports and reports
-     * open_ports=0 even though target->results lists open services. */
-    uint16_t open_ports[NP_PIPELINE_MAX_OPEN_PORTS];
-    uint32_t open_count = 0;
-    for (uint32_t i = 0;
-         i < target->port_count && open_count < NP_PIPELINE_MAX_OPEN_PORTS;
-         i++)
-    {
-        if (target->results[i].state == NP_PORT_OPEN)
-            open_ports[open_count++] = target->results[i].port;
-    }
-
-    np_status_t st = np_os_detect_pipeline_auto_ports(
-        ip, port, open_count > 0 ? open_ports : NULL, open_count, NULL, &active);
-    if (st != NP_OK)
-    {
-        LOGW("OS detection failed for %s: %s", ip, np_status_str(st));
-        return NP_OK;
-    }
-
-    if (previous.os_guess_passive[0])
-    {
-        strncpy(active.os_guess_passive,
-                previous.os_guess_passive,
-                sizeof(active.os_guess_passive) - 1);
-        active.os_guess_passive[sizeof(active.os_guess_passive) - 1] = 0;
-        active.passive_confidence = previous.passive_confidence;
-        active.passive_evidence_count = previous.passive_evidence_count;
-        active.passive_low_confidence = previous.passive_low_confidence;
-    }
-
-    if (active.best_os[0] == 0 && previous.best_os[0] != 0)
-    {
-        strncpy(active.best_os, previous.best_os, sizeof(active.best_os) - 1);
-        active.best_os[sizeof(active.best_os) - 1] = 0;
-
-        strncpy(active.best_family,
-                previous.best_family,
-                sizeof(active.best_family) - 1);
-        active.best_family[sizeof(active.best_family) - 1] = 0;
-
-        strncpy(active.best_cpe, previous.best_cpe, sizeof(active.best_cpe) - 1);
-        active.best_cpe[sizeof(active.best_cpe) - 1] = 0;
-        active.best_confidence = previous.best_confidence;
-    }
-
-    target->os_result = active;
-    target->os_result_valid =
-        target->os_result.best_confidence > 0 ||
-        target->os_result.os_guess_passive[0] != 0;
-
-    return NP_OK;
-}
-
-typedef struct
-{
-    np_config_t *cfg;
-    uint32_t target_idx;
-    volatile sig_atomic_t *interrupted;
-} np_os_detect_task_t;
-
-static void np_os_detect_task_worker(void *arg)
-{
-    np_os_detect_task_t *task = (np_os_detect_task_t *)arg;
-    if (!task)
-        return;
-
-    if (!task->interrupted || !*task->interrupted)
-        (void)np_scan_os_detect_run_target(task->cfg, task->target_idx);
-
-    free(task);
-}
-
-np_status_t np_scan_os_detect_run(np_config_t *cfg,
-                                  volatile sig_atomic_t *interrupted)
-{
-    if (!cfg)
-        return NP_ERR_ARGS;
-
-    if (cfg->target_count == 0)
-        return NP_OK;
-
-    uint32_t workers = cfg->threads ? cfg->threads : NP_DEFAULT_THREADS;
-    if (workers < 1)
-        workers = 1;
-    if (workers > cfg->target_count)
-        workers = cfg->target_count;
-    if (workers > 64)
-        workers = 64;
-
-    np_pool_t *pool = np_pool_create(workers, cfg->target_count);
-    if (!pool)
-    {
-        for (uint32_t i = 0; i < cfg->target_count; i++)
-        {
-            if (interrupted && *interrupted)
-                break;
-            (void)np_scan_os_detect_run_target(cfg, i);
-        }
-        return NP_OK;
-    }
-
-    for (uint32_t i = 0; i < cfg->target_count; i++)
-    {
-        if (interrupted && *interrupted)
-            break;
-
-        np_os_detect_task_t *task = calloc(1, sizeof(*task));
-        if (!task)
-        {
-            np_pool_wait(pool);
-            np_pool_destroy(pool, true);
-            return NP_ERR_MEMORY;
-        }
-
-        task->cfg = cfg;
-        task->target_idx = i;
-        task->interrupted = interrupted;
-
-        if (np_pool_submit_bounded(pool, np_os_detect_task_worker, task) != 0)
-        {
-            free(task);
-            np_pool_wait(pool);
-            np_pool_destroy(pool, true);
-            return NP_ERR_SYSTEM;
-        }
-    }
-
-    np_pool_wait(pool);
-    np_pool_destroy(pool, true);
-
-    return NP_OK;
 }
 
 /* ───────────────────────────────────────────── */
@@ -902,15 +709,7 @@ np_progress_work_total_legacy(const np_config_t *cfg)
     if (np_scan_type_is_raw_tcp(cfg->scan_type))
         total += 1;
 
-    if (!cfg->framework_mode && cfg->service_version_detect)
-        total += 2;
-
-    if (!cfg->framework_mode && cfg->tls_info)
-        total += 1;
-
-    if (!cfg->framework_mode && cfg->os_detect)
-        total += 1;
-
+    /* Port scan only. Version, TLS, and OS detection are separate modules. */
     return total > 0 ? total : 1;
 }
 
@@ -1018,46 +817,6 @@ np_scanner_run(np_config_t *cfg,
             np_arena_destroy(scan_arena);
             np_stats_display_stop();
             return rc;
-        }
-
-        if (!cfg->framework_mode && cfg->service_version_detect)
-        {
-            np_status_t sv_rc = np_service_version_run(cfg);
-            if (sv_rc != NP_OK)
-            {
-                np_arena_destroy(scan_arena);
-                np_stats_display_stop();
-                return sv_rc;
-            }
-            np_stats_inc_work_completed(1);
-
-            sv_rc = np_service_detect_run(cfg);
-            if (sv_rc != NP_OK)
-            {
-                np_arena_destroy(scan_arena);
-                np_stats_display_stop();
-                return sv_rc;
-            }
-            np_stats_inc_work_completed(1);
-        }
-
-        if (!cfg->framework_mode && cfg->tls_info)
-        {
-            np_status_t tls_rc = np_tls_probe_run(cfg);
-            if (tls_rc != NP_OK)
-            {
-                np_arena_destroy(scan_arena);
-                np_stats_display_stop();
-                return tls_rc;
-            }
-
-            np_stats_inc_work_completed(1);
-        }
-
-        if (!cfg->framework_mode && cfg->os_detect)
-        {
-            (void)np_scan_os_detect_run(cfg, interrupted);
-            np_stats_inc_work_completed(1);
         }
 
         np_arena_destroy(scan_arena);
@@ -1196,45 +955,6 @@ np_scanner_run(np_config_t *cfg,
     np_hq_destroy(&host_queue);
     np_hp_destroy(&progress);
     np_arena_destroy(scan_arena);
-
-    if (!cfg->framework_mode && cfg->service_version_detect)
-    {
-        np_status_t sv_rc = np_service_version_run(cfg);
-        if (sv_rc != NP_OK)
-        {
-            np_stats_display_stop();
-            return sv_rc;
-        }
-
-        np_stats_inc_work_completed(1);
-
-        sv_rc = np_service_detect_run(cfg);
-        if (sv_rc != NP_OK)
-        {
-            np_stats_display_stop();
-            return sv_rc;
-        }
-
-        np_stats_inc_work_completed(1);
-    }
-
-    if (!cfg->framework_mode && cfg->tls_info)
-    {
-        np_status_t tls_rc = np_tls_probe_run(cfg);
-        if (tls_rc != NP_OK)
-        {
-            np_stats_display_stop();
-            return tls_rc;
-        }
-
-        np_stats_inc_work_completed(1);
-    }
-
-    if (!cfg->framework_mode && cfg->os_detect)
-    {
-        (void)np_scan_os_detect_run(cfg, interrupted);
-        np_stats_inc_work_completed(1);
-    }
 
     np_stats_display_stop();
 

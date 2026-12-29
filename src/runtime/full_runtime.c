@@ -1,5 +1,6 @@
 #include "runtime/full_runtime.h"
 
+#include "recon/submodules/os_detect/os_detect.h"
 #include "recon/submodules/scanner/scanner_internal.h"
 #include "recon/submodules/scanner/service_version.h"
 #include "recon/submodules/scanner/service_detect.h"

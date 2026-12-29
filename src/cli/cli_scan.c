@@ -71,11 +71,14 @@ int cmd_scan(int argc, char **argv)
     cfg->recon_cli_mode = true;
 
     /*
-     * OS detection runs through the os_detect pipeline by default. It needs
-     * raw sockets, so np_cli_scan_requires_root() enforces root for it.
-     * Use --no-os-detect for an unprivileged recon scan.
+     * Default scan is port enumeration only. OS detection stays in the
+     * os_detect module and runs from `os-detect` / recon analyze, or when
+     * the caller passes --os-detect. Service versioning and TLS enrichment
+     * are likewise off unless requested.
      */
-    cfg->os_detect    = true;
+    cfg->os_detect = false;
+    cfg->service_version_detect = false;
+    cfg->tls_info = false;
 
     /*
      * Build a clean argument array:
@@ -273,6 +276,12 @@ int cmd_scan(int argc, char **argv)
             continue;
         }
 
+        if (strcmp(cur, "--os-detect") == 0)
+        {
+            cfg->os_detect = true;
+            continue;
+        }
+
         if (strcmp(cur, "--no-os-detect") == 0)
         {
             cfg->os_detect = false;
@@ -322,7 +331,7 @@ int cmd_scan(int argc, char **argv)
 
     if (np_cli_scan_requires_root(cfg) &&
         !np_cli_require_root("Selected scan mode/flags",
-                             "Run with sudo, or add --no-os-detect with --connect/-sT for an unprivileged TCP connect scan"))
+                             "Run with sudo, or use --connect/-sT for an unprivileged TCP connect scan"))
     {
         np_config_destroy(cfg);
         return 3;

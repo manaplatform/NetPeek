@@ -197,11 +197,6 @@ np_status_t np_scanner_run_single_target_internal(np_config_t *cfg,
                                                   volatile sig_atomic_t *interrupted,
                                                   bool syn_shared);
 
-np_status_t np_scan_os_detect_run_target(np_config_t *cfg,
-                                         uint32_t target_idx);
-np_status_t np_scan_os_detect_run(np_config_t *cfg,
-                                  volatile sig_atomic_t *interrupted);
-
 np_status_t np_udp_require_icmp_support(const np_config_t *cfg);
 /* helpers */
 void np_print_progress(np_work_queue_t *q,

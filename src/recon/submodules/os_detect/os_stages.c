@@ -238,6 +238,9 @@ int stage_port_discovery(np_pipeline_ctx_t *ctx)
     if (!ctx || !ctx->target_ip[0])
         return -1;
 
+    /* Ports already projected from the recon module's scan: nothing to probe.
+     * The recon ENUM/scanner stage owns port discovery, so OS detection reuses
+     * that result instead of launching a second sweep of the same target. */
     if (ctx->open_port_count > 0)
     {
         if (ctx->primary_open_port == 0)
@@ -268,6 +271,17 @@ int stage_port_discovery(np_pipeline_ctx_t *ctx)
                  ctx->user_port, ctx->closed_port);
 
         return 0;
+    }
+
+    /* Recon already enumerated this target and found no usable open port.
+     * Sweeping again here would repeat work the recon module just did (and,
+     * because every os-detect worker ran it concurrently, it was the dominant
+     * cost of a full scan). Honour osscan-limit semantics and stop. */
+    if (ctx->ports_from_recon)
+    {
+        pipe_log(NP_PIPE_LOG_WARN, "stage",
+                 "recon scan reported no open ports; skipping duplicate sweep");
+        return -1;
     }
 
     pthread_t threads[NUM_SCAN_THREADS];
@@ -1022,4 +1036,64 @@ int stage_banner_grab(np_pipeline_ctx_t *ctx)
              matched - fallback_applied, fallback_applied);
 
     return 0;
+}
+/* ================================================================ */
+/* Recon Scan Reuse                                                 */
+/* ================================================================ */
+
+/*
+ * Project the recon module's scan output onto the pipeline context.
+ *
+ * The scanner/ENUM stage has already classified every port it probed and
+ * stored that in target->results. OS detection consumes that state here:
+ * open ports become the probe targets and a confirmed closed port becomes
+ * the RST baseline, so Stage 1 never repeats the port sweep. This is the
+ * scan -> recon module handoff that removes the duplicated top-1000
+ * blocking-connect sweep from a full scan.
+ */
+void np_os_pipeline_load_recon_ports(np_pipeline_ctx_t *ctx,
+                                     const np_target_t *target)
+{
+    if (!ctx || !target)
+        return;
+
+    uint32_t count = 0;
+    uint16_t closed = 0;
+
+    if (target->results)
+    {
+        for (uint32_t i = 0;
+             i < target->port_count && count < NP_PIPELINE_MAX_OPEN_PORTS;
+             i++)
+        {
+            np_port_state_t state = target->results[i].state;
+
+            if (state == NP_PORT_OPEN || state == NP_PORT_OPEN_FILTERED)
+                ctx->open_ports[count++] = target->results[i].port;
+            else if (state == NP_PORT_CLOSED && closed == 0)
+                closed = target->results[i].port;
+        }
+    }
+
+    ctx->open_port_count = count;
+
+    /* Only treat the context as recon-fed when recon actually enumerated this
+     * target. A target with no port results at all (e.g. a -sn run) keeps the
+     * legacy discovery fallback so detection coverage is not silently lost. */
+    ctx->ports_from_recon = target->port_count > 0;
+
+    if (ctx->user_port != 0)
+    {
+        /* Caller asked for a specific probe port; keep it. */
+        ctx->primary_open_port = ctx->user_port;
+    }
+    else if (count > 0)
+    {
+        /* Preserve scan order: the recon module already ranked what it found. */
+        ctx->primary_open_port = ctx->open_ports[0];
+    }
+
+    /* Reuse a closed port recon already proved rather than probing for one. */
+    if (closed != 0)
+        ctx->closed_port = closed;
 }
